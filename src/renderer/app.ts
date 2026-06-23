@@ -182,12 +182,17 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   appEvents.on(Events.RECONSTRUCTION_START, async () => {
     const settings = settingsUI.getSettings();
-    if (!settings.kieApiKey.trim()) {
+    const provider = settings.reconstructionProvider;
+    const isAgnes = provider === 'agnes';
+    const apiKey = isAgnes ? settings.agnesApiKey : settings.kieApiKey;
+    const providerLabel = isAgnes ? 'Agnes' : 'KIE';
+
+    if (!apiKey.trim()) {
       settingsUI.open();
       appEvents.emit(Events.APP_ERROR, {
         code: 'EXTERNAL_API_ERROR',
-        message: '缺少 KIE API Key',
-        detail: '请在设置中填写 KIE 密钥后再开始重构',
+        message: `缺少 ${providerLabel} API Key`,
+        detail: `请在设置中填写 ${providerLabel} 密钥后再开始重构`,
       } satisfies AppError);
       return;
     }
@@ -205,7 +210,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         provider: settings.reconstructionProvider,
         model: settings.reconstructionModel,
         inputMode: 'single',
-        apiKey: settings.kieApiKey,
+        apiKey,
+        baseUrl: isAgnes ? settings.agnesBaseUrl : undefined,
         gaussianBlob: capturedBlob,
         referenceBlob: originalBlob,
         resolution: settings.reconstructionResolution,

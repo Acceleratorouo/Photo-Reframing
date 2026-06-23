@@ -16,6 +16,8 @@ import {
 const KIE_API_BASE_URL = 'https://api.kie.ai';
 const KIE_FILE_BASE_URL = 'https://kieai.redpandaai.co';
 const KIE_MAX_POLL_MS = 15 * 60 * 1000;
+
+const AGNES_DEFAULT_BASE_URL = 'https://apihub.agnes-ai.com/v1';
 const REPAIR_MASK_PROMPT =
   `Bright magenta regions (${RECONSTRUCTION_REPAIR_MASK_COLOR}) are repair masks, not real scene content. Remove every mask-colored area completely and reconstruct those marked regions naturally. Treat marked areas as the highest-priority damage regions.`;
 
@@ -92,6 +94,7 @@ type ReconstructionRequest = {
   model: ReconstructionModel;
   inputMode: ReconstructionInputMode;
   apiKey: string;
+  baseUrl?: string;
   gaussianBlob: Blob;
   referenceBlob: Blob;
   resolution: ReconstructionResolution;
@@ -157,7 +160,9 @@ const KIE_ASPECT_RATIOS: Array<{ value: Exclude<KieAspectRatio, 'auto'>; ratio: 
   { value: '9:21', ratio: 9 / 21 },
 ];
 
-const KIE_MODEL_CONFIGS: Record<ReconstructionModel, KieModelConfig> = {
+type KieReconstructionModel = 'gpt-image-2' | 'seedream-5-lite' | 'nano-banana-2';
+
+const KIE_MODEL_CONFIGS: Record<KieReconstructionModel, KieModelConfig> = {
   'gpt-image-2': {
     id: 'gpt-image-2',
     label: 'GPT Image 2',
@@ -203,8 +208,14 @@ const kieAdapter: ProviderAdapter = {
   reconstruct: reconstructWithKie,
 };
 
+const agnesAdapter: ProviderAdapter = {
+  id: 'agnes',
+  reconstruct: reconstructWithAgnes,
+};
+
 const providers: Record<ReconstructionProvider, ProviderAdapter> = {
   kie: kieAdapter,
+  agnes: agnesAdapter,
 };
 
 export async function runImageReconstruction(request: ReconstructionRequest): Promise<Blob> {
@@ -221,7 +232,8 @@ async function reconstructWithKie(request: ReconstructionRequest): Promise<Blob>
     throw new Error('请先在设置里填写 KIE API Key');
   }
 
-  const modelConfig = KIE_MODEL_CONFIGS[request.model] ?? KIE_MODEL_CONFIGS['gpt-image-2'];
+  const modelConfig =
+    KIE_MODEL_CONFIGS[request.model as KieReconstructionModel] ?? KIE_MODEL_CONFIGS['gpt-image-2'];
   const gaussianInput = await normalizeUploadImage(request.gaussianBlob, 'sharp-viewer-gaussian.jpg');
   const aspectRatioPromise = pickClosestAspectRatio(gaussianInput.blob, modelConfig.supportedAspectRatios);
   const gaussianUrlPromise = uploadKieFile(gaussianInput.blob, gaussianInput.fileName, apiKey);
@@ -385,6 +397,126 @@ function parseKieResultUrl(resultJson: string | undefined): string | null {
   } catch {
     return null;
   }
+}
+
+async function reconstructWithAgnes(request: ReconstructionRequest): Promise<Blob> {
+  const apiKey = request.apiKey.trim();
+  if (!apiKey) {
+    throw new Error('请先在设置里填写 Agnes API Key');
+  }
+
+  const baseUrl = (request.baseUrl ?? AGNES_DEFAULT_BASE_URL).replace(/\/$/, '');
+  const model = request.model === 'agnes-image-2.1-flash' ? 'agnes-image-2.1-flash' : 'agnes-image-2.0-flash';
+  const prompt =
+    request.inputMode === 'dual' ? DUAL_IMAGE_RECONSTRUCTION_PROMPT : SINGLE_IMAGE_RECONSTRUCTION_PROMPT;
+
+  const imageDataUrls: string[] = [];
+  const gaussianDataUrl = await blobToBase64DataUrl(request.gaussianBlob);
+  imageDataUrls.push(gaussianDataUrl);
+  if (request.inputMode === 'dual') {
+    imageDataUrls.push(await blobToBase64DataUrl(request.referenceBlob));
+  }
+
+  const size = resolveAgnesSize(request.gaussianBlob, request.resolution);
+
+  const requestBody: Record<string, unknown> = {
+    model,
+    prompt,
+    response_format: 'url',
+    image: imageDataUrls,
+  };
+  if (model === 'agnes-image-2.0-flash') {
+    requestBody.tags = ['img2img'];
+  }
+  if (size) {
+    requestBody.size = size;
+  }
+
+  console.info('[Agnes images/generations request]', JSON.stringify({ ...requestBody, image: '<base64>' }, null, 2));
+
+  const response = await fetch(`${baseUrl}/images/generations`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(requestBody),
+  });
+
+  const data = await readJson<{
+    data?: Array<{ url?: string; b64_json?: string }>;
+    error?: { message?: string };
+  }>(response);
+
+  if (!response.ok || data.error) {
+    throw new Error(data.error?.message ?? `Agnes 生图请求失败: ${response.status}`);
+  }
+
+  const resultUrl = data.data?.[0]?.url;
+  const b64Json = data.data?.[0]?.b64_json;
+
+  if (b64Json) {
+    return dataUrlToBlob(`data:image/png;base64,${b64Json}`);
+  }
+
+  if (!resultUrl) {
+    throw new Error('Agnes 没有返回图片 URL');
+  }
+
+  const imageResponse = await fetch(resultUrl);
+  if (!imageResponse.ok) {
+    throw new Error(`下载 Agnes 生成结果失败: ${imageResponse.status}`);
+  }
+  return imageResponse.blob();
+}
+
+async function blobToBase64DataUrl(blob: Blob): Promise<string> {
+  const pngBlob = blob.type === 'image/png' ? blob : await convertImageBlob(blob, 'image/png');
+  const buffer = await pngBlob.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  for (let i = 0; i < bytes.byteLength; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return `data:image/png;base64,${btoa(binary)}`;
+}
+
+function dataUrlToBlob(dataUrl: string): Blob {
+  const parts = dataUrl.split(',');
+  const header = parts[0];
+  const base64 = parts[1];
+  const mimeMatch = header.match(/:(.*?);/);
+  const mime = mimeMatch?.[1] ?? 'image/png';
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mime });
+}
+
+async function resolveAgnesSize(blob: Blob, resolution: ReconstructionResolution): Promise<string | null> {
+  const size = await getImageSize(blob);
+  if (!size) return resolution === '4K' ? '1536x1536' : '1024x1024';
+
+  const ratio = size.width / size.height;
+  const target = resolution === '4K' ? 1536 : 1024;
+  let width: number;
+  let height: number;
+
+  if (ratio >= 1) {
+    height = target;
+    width = Math.round(target * ratio);
+  } else {
+    width = target;
+    height = Math.round(target / ratio);
+  }
+
+  // 对齐到 64 的倍数，多数图像模型更容易接受
+  width = Math.ceil(width / 64) * 64;
+  height = Math.ceil(height / 64) * 64;
+
+  return `${width}x${height}`;
 }
 
 async function pickClosestAspectRatio(blob: Blob, supportedAspectRatios: KieAspectRatio[]): Promise<KieAspectRatio> {

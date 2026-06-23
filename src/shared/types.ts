@@ -156,8 +156,13 @@ export interface ExternalApiConfig {
   fieldName: string;
 }
 
-export type ReconstructionProvider = 'kie';
-export type ReconstructionModel = 'gpt-image-2' | 'seedream-5-lite' | 'nano-banana-2';
+export type ReconstructionProvider = 'kie' | 'agnes';
+export type ReconstructionModel =
+  | 'gpt-image-2'
+  | 'seedream-5-lite'
+  | 'nano-banana-2'
+  | 'agnes-image-2.0-flash'
+  | 'agnes-image-2.1-flash';
 export type ReconstructionInputMode = 'single' | 'dual';
 export type ReconstructionResolution = '2K' | '4K';
 export type WindowControlAction = 'minimize' | 'toggle-maximize' | 'close';
@@ -181,6 +186,8 @@ export interface ViewerSettings {
   reconstructionModel: ReconstructionModel;
   reconstructionInputMode: ReconstructionInputMode;
   kieApiKey: string;
+  agnesApiKey: string;
+  agnesBaseUrl: string;
   reconstructionResolution: ReconstructionResolution;
 }
 
